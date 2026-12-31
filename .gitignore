@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# macOS
+.DS_Store
+
+# Never accidentally commit local vaults or disk images
+*.sparsebundle/
+*.sparseimage
+*.dmg
+*.asif
+.locks/

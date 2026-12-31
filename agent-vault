@@ -1,0 +1,1112 @@
+#!/usr/bin/env python3
+"""agent-vault: Low-friction, hardened manager for encrypted APFS vaults on macOS.
+
+Manages AES-256 encrypted APFS sparsebundle vaults with:
+- Passphrase-gated encryption independent of macOS login/Keychain
+- Private 0700 mountpoints under a 0500 parent directory (prevents plaintext
+  spillover when closed)
+- Spotlight, Finder (-nobrowse), fseventsd, and Time Machine protections
+- Clear busy-process diagnostics on close (via lsof)
+- Native diskutil image support on macOS 26+ with hdiutil fallback on older macOS
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import errno
+import fcntl
+import getpass
+import os
+import platform
+import plistlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator
+
+__version__ = "1.0.0"
+
+DEFAULT_VAULT_NAME = "default"
+DEFAULT_VAULT_SIZE = "20g"
+DEFAULT_HOME_DIR = Path.home() / ".agent-vault"
+
+VAULT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SIZE_SPEC_RE = re.compile(r"^[0-9]+(\.[0-9]+)?[bkmgtpeBKMGTPE]?[bB]?$")
+
+CLOUD_SYNC_MARKERS = (
+    "Library/Mobile Documents",
+    "Library/CloudStorage",
+)
+
+MIN_PASSPHRASE_LENGTH = 8
+RECOMMENDED_PASSPHRASE_LENGTH = 14
+
+
+class VaultError(Exception):
+    """Expected operational or validation error with a clean user-facing message."""
+
+    def __init__(self, message: str, exit_code: int = 1) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+@dataclass(frozen=True)
+class AttachedImage:
+    image_path: Path
+    dev_entry: str
+    mount_point: Path | None
+
+
+def _eprint(msg: str) -> None:
+    print(msg, file=sys.stderr)
+
+
+def _macos_major_version() -> int:
+    ver = platform.mac_ver()[0]
+    if not ver:
+        return 0
+    try:
+        return int(ver.split(".")[0])
+    except ValueError:
+        return 0
+
+
+def _ensure_macos() -> None:
+    if sys.platform != "darwin":
+        raise VaultError("agent-vault only supports macOS (Darwin).")
+
+
+def validate_vault_name(name: str) -> str:
+    if not VAULT_NAME_RE.match(name):
+        raise VaultError(
+            f"Invalid vault name {name!r}. Use 1-64 characters: letters, digits, '.', '_', '-' "
+            "(must start with a letter or digit)."
+        )
+    if name in {".", ".."}:
+        raise VaultError(f"Invalid vault name {name!r}.")
+    return name
+
+
+def validate_size_spec(size: str) -> str:
+    if not SIZE_SPEC_RE.match(size):
+        raise VaultError(
+            f"Invalid size {size!r}. Examples: 10g, 20g, 500m, 1t."
+        )
+    return size
+
+
+def validate_passphrase(passphrase: str, *, for_create: bool = False) -> bytes:
+    if not passphrase:
+        raise VaultError("Passphrase cannot be empty.")
+    if "\x00" in passphrase or "\n" in passphrase or "\r" in passphrase:
+        raise VaultError("Passphrase cannot contain NUL or newline characters.")
+    if for_create and len(passphrase) < MIN_PASSPHRASE_LENGTH:
+        raise VaultError(
+            f"Passphrase must be at least {MIN_PASSPHRASE_LENGTH} characters."
+        )
+    return passphrase.encode("utf-8")
+
+
+def read_passphrase(
+    *,
+    prompt: str,
+    confirm: bool = False,
+    passphrase_fd: int | None = None,
+    for_create: bool = False,
+) -> bytes:
+    if passphrase_fd is not None:
+        try:
+            with os.fdopen(os.dup(passphrase_fd), "rb", closefd=True) as fh:
+                raw = fh.read()
+        except OSError as exc:
+            raise VaultError(f"Failed to read passphrase from fd {passphrase_fd}: {exc}") from exc
+        if raw.endswith(b"\r\n"):
+            raw = raw[:-2]
+        elif raw.endswith(b"\n"):
+            raw = raw[:-1]
+        elif raw.endswith(b"\x00"):
+            raw = raw[:-1]
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise VaultError("Passphrase must be valid UTF-8.") from exc
+        return validate_passphrase(text, for_create=for_create)
+
+    try:
+        pw1 = getpass.getpass(prompt)
+    except (EOFError, KeyboardInterrupt) as exc:
+        raise VaultError("Passphrase entry cancelled.", exit_code=130) from exc
+
+    pw_bytes = validate_passphrase(pw1, for_create=for_create)
+
+    if confirm:
+        if len(pw1) < RECOMMENDED_PASSPHRASE_LENGTH:
+            _eprint(
+                f"Note: passphrase is {len(pw1)} chars; {RECOMMENDED_PASSPHRASE_LENGTH}+ "
+                "chars is recommended."
+            )
+        try:
+            pw2 = getpass.getpass("Confirm passphrase: ")
+        except (EOFError, KeyboardInterrupt) as exc:
+            raise VaultError("Passphrase entry cancelled.", exit_code=130) from exc
+        if pw1 != pw2:
+            raise VaultError("Passphrases do not match.")
+
+    return pw_bytes
+
+
+def _check_not_symlink_and_owned(path: Path) -> None:
+    if path.is_symlink():
+        raise VaultError(f"Refusing to use symlink path: {path}")
+    if path.exists():
+        st = path.lstat()
+        if st.st_uid != os.getuid():
+            raise VaultError(f"Path is not owned by current user: {path}")
+
+
+def _check_not_cloud_synced(path: Path, allow_cloud: bool) -> None:
+    if allow_cloud:
+        return
+    resolved = str(path.expanduser().resolve(strict=False))
+    for marker in CLOUD_SYNC_MARKERS:
+        if f"/{marker}/" in resolved or resolved.endswith(f"/{marker}"):
+            raise VaultError(
+                f"Refusing to store vaults inside cloud-synced directory ({path}). "
+                "Cloud syncing live sparsebundles risks corruption and leaks encrypted bands. "
+                "Choose a local path or pass --allow-cloud-path to override."
+            )
+
+
+class VaultStore:
+    """Manages filesystem layout, locking, and anti-spillover mountpoint permissions."""
+
+    def __init__(self, home: Path, *, allow_cloud: bool = False) -> None:
+        self.home = home.expanduser()
+        _check_not_cloud_synced(self.home, allow_cloud)
+        self.vaults_dir = self.home / "vaults"
+        self.mnt_dir = self.home / "mnt"
+        self.locks_dir = self.home / ".locks"
+
+    def ensure_layout(self) -> None:
+        for d in (self.home, self.vaults_dir, self.locks_dir):
+            _check_not_symlink_and_owned(d)
+            d.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(d, 0o700)
+
+        _check_not_symlink_and_owned(self.mnt_dir)
+        if not self.mnt_dir.exists():
+            self.mnt_dir.mkdir(mode=0o700)
+            os.chmod(self.mnt_dir, 0o500)
+        else:
+            # Ensure strictly owner-only (either 0500 locked or 0700 during op)
+            mode = stat.S_IMODE(self.mnt_dir.lstat().st_mode)
+            if mode & 0o077:
+                os.chmod(self.mnt_dir, 0o500)
+
+    def bundle_path(self, name: str) -> Path:
+        validate_vault_name(name)
+        return self.vaults_dir / f"{name}.sparsebundle"
+
+    def mount_path(self, name: str) -> Path:
+        validate_vault_name(name)
+        return self.mnt_dir / name
+
+    @contextlib.contextmanager
+    def lock_vault(self, name: str) -> Iterator[None]:
+        self.ensure_layout()
+        lock_file = self.locks_dir / f"{name}.lock"
+        _check_not_symlink_and_owned(lock_file)
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise VaultError(
+                    f"Another agent-vault operation is currently running on '{name}'."
+                ) from exc
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    @contextlib.contextmanager
+    def writable_mnt_parent(self) -> Iterator[None]:
+        """Temporarily allow creating/removing mountpoint dirs inside mnt/, then lock to 0500."""
+        _check_not_symlink_and_owned(self.mnt_dir)
+        os.chmod(self.mnt_dir, 0o700)
+        try:
+            yield
+        finally:
+            try:
+                os.chmod(self.mnt_dir, 0o500)
+            except OSError:
+                pass
+
+    def prepare_mountpoint(self, name: str) -> Path:
+        mnt = self.mount_path(name)
+        with self.writable_mnt_parent():
+            _check_not_symlink_and_owned(mnt)
+            if mnt.exists():
+                if not mnt.is_dir():
+                    raise VaultError(f"Mountpoint path exists and is not a directory: {mnt}")
+                if any(mnt.iterdir()):
+                    raise VaultError(
+                        f"Refusing to mount over non-empty directory: {mnt}\n"
+                        "Move or remove files in that directory first."
+                    )
+                os.chmod(mnt, 0o700)
+            else:
+                mnt.mkdir(mode=0o700)
+                os.chmod(mnt, 0o700)
+        return mnt
+
+    def remove_mountpoint_if_empty(self, name: str) -> None:
+        mnt = self.mount_path(name)
+        if not mnt.exists() and not mnt.is_symlink():
+            # Ensure parent is locked down to 0500 regardless
+            if self.mnt_dir.exists():
+                os.chmod(self.mnt_dir, 0o500)
+            return
+        with self.writable_mnt_parent():
+            if mnt.is_symlink():
+                return
+            try:
+                mnt.rmdir()
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.EBUSY, errno.ENOTEMPTY):
+                    raise
+
+    def list_vaults(self) -> list[str]:
+        if not self.vaults_dir.exists():
+            return []
+        names: list[str] = []
+        for entry in sorted(self.vaults_dir.iterdir()):
+            if entry.name.endswith(".sparsebundle") and not entry.is_symlink():
+                stem = entry.name[: -len(".sparsebundle")]
+                if VAULT_NAME_RE.match(stem):
+                    names.append(stem)
+        return names
+
+
+class DiskImageBackend:
+    """Wrapper over macOS diskutil image (macOS 26+) and hdiutil."""
+
+    def __init__(self, *, prefer_diskutil_image: bool | None = None) -> None:
+        if prefer_diskutil_image is None:
+            self.use_diskutil_image = _macos_major_version() >= 26
+        else:
+            self.use_diskutil_image = prefer_diskutil_image
+
+    def _run(
+        self,
+        cmd: list[str],
+        *,
+        stdin_bytes: bytes | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            cmd,
+            input=stdin_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+    @staticmethod
+    def _clean_err(res: subprocess.CompletedProcess[bytes]) -> str:
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        out = res.stdout.decode("utf-8", errors="replace").strip()
+        # Strip noisy deprecation warnings if another line has the real error
+        lines = [
+            ln for ln in err.splitlines()
+            if ln.strip() and "is deprecated. Please use" not in ln
+        ]
+        if lines:
+            return "\n".join(lines)
+        return err or out or f"Command exited with status {res.returncode}"
+
+    @staticmethod
+    def _parse_plist_output(stdout: bytes) -> dict[str, Any]:
+        # Occasionally tools emit non-XML noise before <?xml; locate the plist start safely.
+        marker = b"<?xml"
+        idx = stdout.find(marker)
+        payload = stdout[idx:] if idx != -1 else stdout
+        data = plistlib.loads(payload)
+        if not isinstance(data, dict):
+            raise VaultError("Unexpected non-dictionary plist output from macOS disk tool.")
+        return data
+
+    def list_attached(self) -> list[AttachedImage]:
+        res = self._run(["hdiutil", "info", "-plist"])
+        if res.returncode != 0:
+            raise VaultError(f"Failed to query attached disk images: {self._clean_err(res)}")
+        data = self._parse_plist_output(res.stdout)
+        attached: list[AttachedImage] = []
+        for img in data.get("images", []):
+            raw_path = img.get("image-path")
+            if not raw_path:
+                continue
+            img_path = Path(raw_path).resolve(strict=False)
+            entities = img.get("system-entities", []) or []
+            mount_point: Path | None = None
+            root_dev: str | None = None
+            any_dev: str | None = None
+            for ent in entities:
+                dev = ent.get("dev-entry")
+                if dev and not any_dev:
+                    any_dev = dev
+                if dev and not ent.get("mount-point") and not root_dev:
+                    # Prefer whole-disk entry (e.g. /dev/disk4 over /dev/disk4s1)
+                    if re.match(r"^/dev/disk[0-9]+$", dev):
+                        root_dev = dev
+                mp = ent.get("mount-point")
+                if mp:
+                    mount_point = Path(mp).resolve(strict=False)
+            dev_entry = root_dev or any_dev or ""
+            attached.append(
+                AttachedImage(
+                    image_path=img_path,
+                    dev_entry=dev_entry,
+                    mount_point=mount_point,
+                )
+            )
+        return attached
+
+    def find_attached(self, bundle: Path) -> AttachedImage | None:
+        target = bundle.resolve(strict=False)
+        for item in self.list_attached():
+            if item.image_path == target:
+                return item
+        return None
+
+    def create_sparsebundle(
+        self,
+        *,
+        bundle: Path,
+        size: str,
+        volname: str,
+        passphrase: bytes,
+    ) -> None:
+        if self.use_diskutil_image:
+            cmd = [
+                "diskutil",
+                "image",
+                "--stdinpassphrase",
+                "--plist",
+                "create",
+                "--encrypt",
+                "blank",
+                "--format",
+                "UDSB",
+                "--size",
+                size,
+                "--volumeName",
+                volname,
+                "-fs",
+                "APFS",
+                str(bundle),
+            ]
+            # diskutil reads passphrase up to newline or EOF
+            res = self._run(cmd, stdin_bytes=passphrase + b"\n")
+            if res.returncode == 0:
+                return
+            # Fall back to hdiutil only if diskutil image verb is unexpectedly unavailable
+            err_lower = res.stderr.decode("utf-8", errors="replace").lower()
+            if "unrecognized verb" not in err_lower and "unknown verb" not in err_lower:
+                raise VaultError(f"Failed to create vault: {self._clean_err(res)}")
+
+        cmd = [
+            "hdiutil",
+            "create",
+            "-type",
+            "SPARSEBUNDLE",
+            "-fs",
+            "APFS",
+            "-encryption",
+            "AES-256",
+            "-size",
+            size,
+            "-volname",
+            volname,
+            "-stdinpass",
+            "-plist",
+            str(bundle),
+        ]
+        res = self._run(cmd, stdin_bytes=passphrase + b"\x00")
+        if res.returncode != 0:
+            raise VaultError(f"Failed to create vault: {self._clean_err(res)}")
+
+    def attach(
+        self,
+        *,
+        bundle: Path,
+        mountpoint: Path,
+        passphrase: bytes,
+        read_only: bool = False,
+    ) -> AttachedImage:
+        if self.use_diskutil_image:
+            cmd = [
+                "diskutil",
+                "image",
+                "--stdinpassphrase",
+                "--plist",
+                "attach",
+                "--nobrowse",
+                "--mountPoint",
+                str(mountpoint),
+                "--mountOptions",
+                "nosuid,nodev",
+            ]
+            if read_only:
+                cmd.append("--readOnly")
+            cmd.append(str(bundle))
+            res = self._run(cmd, stdin_bytes=passphrase + b"\n")
+            if res.returncode == 0:
+                # Confirm mount via hdiutil info (authoritative cross-version view)
+                info = self.find_attached(bundle)
+                if info is not None and info.mount_point is not None:
+                    return info
+                # Fallback to parsing diskutil plist if hdiutil info lags momentarily
+                dev = self._extract_dev_from_diskutil_plist(res.stdout)
+                return AttachedImage(
+                    image_path=bundle.resolve(strict=False),
+                    dev_entry=dev,
+                    mount_point=mountpoint.resolve(strict=False),
+                )
+            err_lower = res.stderr.decode("utf-8", errors="replace").lower()
+            if "unrecognized verb" not in err_lower and "unknown verb" not in err_lower:
+                self._raise_attach_error(res)
+
+        cmd = [
+            "hdiutil",
+            "attach",
+            "-stdinpass",
+            "-plist",
+            "-nobrowse",
+            "-noautoopen",
+            "-mountpoint",
+            str(mountpoint),
+        ]
+        if read_only:
+            cmd.append("-readonly")
+        cmd.append(str(bundle))
+        res = self._run(cmd, stdin_bytes=passphrase + b"\x00")
+        if res.returncode != 0:
+            self._raise_attach_error(res)
+
+        data = self._parse_plist_output(res.stdout)
+        entities = data.get("system-entities", []) or []
+        mounted: Path | None = None
+        dev_entry = ""
+        for ent in entities:
+            dev = ent.get("dev-entry")
+            if dev and re.match(r"^/dev/disk[0-9]+$", dev) and not dev_entry:
+                dev_entry = dev
+            if ent.get("mount-point"):
+                mounted = Path(ent["mount-point"]).resolve(strict=False)
+        if not dev_entry and entities:
+            dev_entry = str(entities[0].get("dev-entry", ""))
+        if mounted is None:
+            raise VaultError(
+                "Disk image attached, but no APFS volume was mounted."
+            )
+        return AttachedImage(
+            image_path=bundle.resolve(strict=False),
+            dev_entry=dev_entry,
+            mount_point=mounted,
+        )
+
+    def _extract_dev_from_diskutil_plist(self, stdout: bytes) -> str:
+        try:
+            data = self._parse_plist_output(stdout)
+        except Exception:
+            return ""
+        for key in ("DiskIdentifier", "DeviceIdentifier", "DeviceNode", "dev-entry"):
+            val = data.get(key)
+            if isinstance(val, str) and val:
+                return val if val.startswith("/dev/") else f"/dev/{val}"
+        return ""
+
+    def _raise_attach_error(self, res: subprocess.CompletedProcess[bytes]) -> None:
+        msg = self._clean_err(res)
+        lower = msg.lower()
+        if "authentication" in lower or "passphrase" in lower or "password" in lower:
+            raise VaultError("Incorrect passphrase.", exit_code=2)
+        raise VaultError(f"Failed to open vault: {msg}")
+
+    def detach(self, attached: AttachedImage, *, force: bool = False) -> None:
+        target = attached.dev_entry or (str(attached.mount_point) if attached.mount_point else "")
+        if not target:
+            raise VaultError("Cannot determine device or mountpoint to detach.")
+
+        cmd = ["hdiutil", "detach", target]
+        if force:
+            cmd.append("-force")
+        res = self._run(cmd)
+        if res.returncode == 0:
+            return
+
+        # Retry briefly once if not forced (handles transient fseventsd/kernel flush)
+        if not force:
+            time.sleep(0.35)
+            res = self._run(cmd)
+            if res.returncode == 0:
+                return
+
+        msg = self._clean_err(res)
+        hint = ""
+        if attached.mount_point is not None and not force:
+            blockers = find_open_processes(attached.mount_point)
+            if blockers:
+                lines = "\n".join(f"  PID {pid:>6}  {proc}" for pid, proc in blockers)
+                hint = (
+                    "\nProcesses holding files open inside the vault:\n"
+                    f"{lines}\n"
+                    "Stop those processes and retry, or pass --force (may risk data loss)."
+                )
+        raise VaultError(f"Failed to close vault: {msg}{hint}")
+
+    def compact(self, bundle: Path, *, passphrase: bytes) -> None:
+        res = self._run(
+            ["hdiutil", "compact", "-stdinpass", str(bundle)],
+            stdin_bytes=passphrase + b"\x00",
+        )
+        if res.returncode != 0:
+            raise VaultError(f"Failed to compact vault: {self._clean_err(res)}")
+
+
+def find_open_processes(mountpoint: Path) -> list[tuple[int, str]]:
+    """Return sorted (pid, command) pairs holding open files under mountpoint."""
+    lsof = shutil.which("lsof")
+    if not lsof:
+        return []
+    res = subprocess.run(
+        [lsof, "-F", "pc", "+f", "--", str(mountpoint)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if res.returncode not in (0, 1):
+        return []
+    seen: dict[int, str] = {}
+    current_pid: int | None = None
+    for line in res.stdout.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("p"):
+            try:
+                current_pid = int(line[1:])
+            except ValueError:
+                current_pid = None
+        elif line.startswith("c") and current_pid is not None:
+            seen[current_pid] = line[1:]
+    return sorted(seen.items())
+
+
+def harden_mounted_volume(mountpoint: Path) -> None:
+    """Enforce owner-only permissions and suppress Spotlight/fseventsd on mounted volume."""
+    try:
+        os.chmod(mountpoint, 0o700)
+    except PermissionError:
+        # Some macOS APFS volume roots disallow chmod by non-root even when user-mounted;
+        # access is already strictly confined to the current user by ~/.agent-vault (0700)
+        # and ~/.agent-vault/mnt (0500).
+        pass
+
+    # Prevent Spotlight indexing (checked by mds immediately on mount)
+    no_index = mountpoint / ".metadata_never_index"
+    if not no_index.exists():
+        fd = os.open(no_index, os.O_CREAT | os.O_WRONLY, 0o600)
+        os.close(fd)
+
+    # Prevent fseventsd from writing event logs into the vault
+    fsevents_dir = mountpoint / ".fseventsd"
+    try:
+        fsevents_dir.mkdir(exist_ok=True, mode=0o700)
+        no_log = fsevents_dir / "no_log"
+        if not no_log.exists():
+            fd = os.open(no_log, os.O_CREAT | os.O_WRONLY, 0o600)
+            os.close(fd)
+    except OSError:
+        pass
+
+    # Best-effort Spotlight off (may require admin on some macOS configs; .metadata_never_index is primary)
+    mdutil = shutil.which("mdutil")
+    if mdutil:
+        subprocess.run(
+            [mdutil, "-i", "off", str(mountpoint)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+
+def harden_bundle_host_side(bundle: Path, *, allow_timemachine: bool = False) -> None:
+    """Restrict sparsebundle directory permissions and exclude live bands from Time Machine."""
+    try:
+        os.chmod(bundle, 0o700)
+    except OSError:
+        pass
+    if not allow_timemachine:
+        tmutil = shutil.which("tmutil")
+        if tmutil:
+            subprocess.run(
+                [tmutil, "addexclusion", str(bundle)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+
+
+def dir_size_bytes(path: Path) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for fname in files:
+            try:
+                total += (Path(root) / fname).lstat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def format_bytes(num: int) -> str:
+    units = ("B", "KB", "MB", "GB", "TB")
+    val = float(num)
+    for unit in units:
+        if val < 1024.0 or unit == units[-1]:
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{num} B"
+
+
+def cmd_create(
+    store: VaultStore,
+    backend: DiskImageBackend,
+    *,
+    name: str,
+    size: str,
+    leave_open: bool,
+    allow_timemachine: bool,
+    passphrase_fd: int | None,
+    quiet: bool,
+) -> int:
+    validate_vault_name(name)
+    validate_size_spec(size)
+
+    with store.lock_vault(name):
+        bundle = store.bundle_path(name)
+        _check_not_symlink_and_owned(bundle)
+        if bundle.exists():
+            raise VaultError(
+                f"Vault '{name}' already exists at {bundle}. "
+                "Choose a different name or open the existing vault."
+            )
+
+        pw = read_passphrase(
+            prompt=f"New passphrase for vault '{name}': ",
+            confirm=True,
+            passphrase_fd=passphrase_fd,
+            for_create=True,
+        )
+
+        volname = f"AgentVault-{name}" if name != DEFAULT_VAULT_NAME else "AgentVault"
+        created = False
+        attached: AttachedImage | None = None
+        try:
+            backend.create_sparsebundle(
+                bundle=bundle,
+                size=size,
+                volname=volname,
+                passphrase=pw,
+            )
+            created = True
+            harden_bundle_host_side(bundle, allow_timemachine=allow_timemachine)
+
+            # Attach once to initialize 0700 root + .metadata_never_index + .fseventsd/no_log
+            mnt = store.prepare_mountpoint(name)
+            attached = backend.attach(bundle=bundle, mountpoint=mnt, passphrase=pw)
+            if attached.mount_point is not None:
+                harden_mounted_volume(attached.mount_point)
+
+            if not leave_open:
+                backend.detach(attached)
+                attached = None
+                store.remove_mountpoint_if_empty(name)
+        except BaseException:
+            # Roll back partial creation cleanly
+            if attached is not None:
+                try:
+                    backend.detach(attached, force=True)
+                except Exception:
+                    pass
+            store.remove_mountpoint_if_empty(name)
+            if created and bundle.exists():
+                shutil.rmtree(bundle, ignore_errors=True)
+            raise
+
+        if leave_open:
+            mnt_str = str(store.mount_path(name))
+            if quiet:
+                print(mnt_str)
+            else:
+                print(f"Created and opened vault '{name}' at {mnt_str}")
+        else:
+            if not quiet:
+                print(f"Created vault '{name}' ({bundle})")
+                print(f"Run 'agent-vault open{'' if name == DEFAULT_VAULT_NAME else ' ' + name}' to unlock.")
+    return 0
+
+
+def cmd_open(
+    store: VaultStore,
+    backend: DiskImageBackend,
+    *,
+    name: str,
+    read_only: bool,
+    passphrase_fd: int | None,
+    quiet: bool,
+) -> int:
+    validate_vault_name(name)
+
+    with store.lock_vault(name):
+        bundle = store.bundle_path(name)
+        _check_not_symlink_and_owned(bundle)
+        if not bundle.exists():
+            hint = f"agent-vault create{'' if name == DEFAULT_VAULT_NAME else ' ' + name}"
+            raise VaultError(f"Vault '{name}' does not exist. Create it first with: {hint}")
+
+        expected_mnt = store.mount_path(name).resolve(strict=False)
+        existing = backend.find_attached(bundle)
+        if existing is not None:
+            if existing.mount_point == expected_mnt:
+                if quiet:
+                    print(str(expected_mnt))
+                else:
+                    print(f"Vault '{name}' is already open at {expected_mnt}")
+                return 0
+            raise VaultError(
+                f"Vault '{name}' is already attached at an unexpected path: "
+                f"{existing.mount_point or existing.dev_entry}. "
+                f"Run 'agent-vault close{'' if name == DEFAULT_VAULT_NAME else ' ' + name}' first."
+            )
+
+        pw = read_passphrase(
+            prompt=f"Passphrase for vault '{name}': ",
+            confirm=False,
+            passphrase_fd=passphrase_fd,
+            for_create=False,
+        )
+
+        mnt = store.prepare_mountpoint(name)
+        try:
+            attached = backend.attach(
+                bundle=bundle,
+                mountpoint=mnt,
+                passphrase=pw,
+                read_only=read_only,
+            )
+            if attached.mount_point is not None and not read_only:
+                harden_mounted_volume(attached.mount_point)
+        except BaseException:
+            store.remove_mountpoint_if_empty(name)
+            raise
+
+        final_mnt = attached.mount_point or mnt
+        if quiet:
+            print(str(final_mnt))
+        else:
+            ro_note = " (read-only)" if read_only else ""
+            print(f"Opened vault '{name}'{ro_note} at {final_mnt}")
+    return 0
+
+
+def cmd_close(
+    store: VaultStore,
+    backend: DiskImageBackend,
+    *,
+    name: str | None,
+    close_all: bool,
+    force: bool,
+    compact: bool,
+    passphrase_fd: int | None,
+    quiet: bool,
+) -> int:
+    if close_all and compact and passphrase_fd is not None:
+        raise VaultError("Cannot combine --all, --compact, and --passphrase-fd.")
+    if close_all:
+        targets = store.list_vaults()
+        if not targets:
+            if not quiet:
+                print("No vaults found.")
+            return 0
+    else:
+        targets = [validate_vault_name(name or DEFAULT_VAULT_NAME)]
+
+    rc = 0
+    for vault_name in targets:
+        with store.lock_vault(vault_name):
+            bundle = store.bundle_path(vault_name)
+            _check_not_symlink_and_owned(bundle)
+            if not bundle.exists():
+                if close_all:
+                    continue
+                raise VaultError(f"Vault '{vault_name}' does not exist.")
+
+            existing = backend.find_attached(bundle)
+            if existing is None:
+                # Clean up any stale empty mountpoint directory
+                store.remove_mountpoint_if_empty(vault_name)
+                if compact:
+                    pw = read_passphrase(
+                        prompt=f"Passphrase to compact vault '{vault_name}': ",
+                        confirm=False,
+                        passphrase_fd=passphrase_fd,
+                        for_create=False,
+                    )
+                    backend.compact(bundle, passphrase=pw)
+                if not quiet and not close_all:
+                    suffix = " (compacted)" if compact else ""
+                    print(f"Vault '{vault_name}' is already closed{suffix}.")
+                continue
+
+            try:
+                backend.detach(existing, force=force)
+            except VaultError as exc:
+                if close_all:
+                    _eprint(f"Error closing '{vault_name}': {exc}")
+                    rc = exc.exit_code
+                    continue
+                raise
+
+            store.remove_mountpoint_if_empty(vault_name)
+            if compact:
+                pw = read_passphrase(
+                    prompt=f"Passphrase to compact vault '{vault_name}': ",
+                    confirm=False,
+                    passphrase_fd=passphrase_fd,
+                    for_create=False,
+                )
+                backend.compact(bundle, passphrase=pw)
+            if not quiet:
+                suffix = " (compacted)" if compact else ""
+                print(f"Closed vault '{vault_name}'{suffix}")
+
+    return rc
+
+
+def cmd_status(
+    store: VaultStore,
+    backend: DiskImageBackend,
+    *,
+    name: str | None,
+) -> int:
+    store.ensure_layout()
+    if name is not None:
+        names = [validate_vault_name(name)]
+        if not store.bundle_path(names[0]).exists():
+            raise VaultError(f"Vault '{names[0]}' does not exist.")
+    else:
+        names = store.list_vaults()
+        if not names:
+            print(f"No vaults found in {store.vaults_dir}")
+            print("Create one with: agent-vault create")
+            return 0
+
+    attached_map = {item.image_path: item for item in backend.list_attached()}
+
+    for vname in names:
+        bundle = store.bundle_path(vname)
+        resolved = bundle.resolve(strict=False)
+        att = attached_map.get(resolved)
+        used = format_bytes(dir_size_bytes(bundle))
+        if att is not None:
+            mp = str(att.mount_point) if att.mount_point else "(attached, unmounted)"
+            print(f"{vname:16} OPEN    {used:>10}  {mp}")
+        else:
+            print(f"{vname:16} CLOSED  {used:>10}  {bundle}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agent-vault",
+        description="Manage AES-256 encrypted APFS sparsebundle vaults on macOS.",
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {__version__}"
+    )
+    parser.add_argument(
+        "--home",
+        type=Path,
+        default=Path(os.environ.get("AGENT_VAULT_HOME", str(DEFAULT_HOME_DIR))),
+        help=f"Vault storage directory (default: {DEFAULT_HOME_DIR} or $AGENT_VAULT_HOME).",
+    )
+    parser.add_argument(
+        "--allow-cloud-path",
+        action="store_true",
+        help="Allow --home inside iCloud Drive / CloudStorage (not recommended).",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # create
+    p_create = sub.add_parser("create", help="Create a new encrypted APFS vault.")
+    p_create.add_argument(
+        "name",
+        nargs="?",
+        default=DEFAULT_VAULT_NAME,
+        help=f"Vault name (default: {DEFAULT_VAULT_NAME}).",
+    )
+    p_create.add_argument(
+        "--size",
+        default=DEFAULT_VAULT_SIZE,
+        help=f"Maximum sparsebundle size (default: {DEFAULT_VAULT_SIZE}).",
+    )
+    p_create.add_argument(
+        "--open",
+        dest="leave_open",
+        action="store_true",
+        help="Leave the vault open immediately after creation.",
+    )
+    p_create.add_argument(
+        "--allow-timemachine",
+        action="store_true",
+        help="Do not add a Time Machine exclusion for the sparsebundle.",
+    )
+    p_create.add_argument(
+        "--passphrase-fd",
+        type=int,
+        default=None,
+        help="Read passphrase from an open file descriptor instead of prompting.",
+    )
+    p_create.add_argument(
+        "-q", "--quiet", action="store_true", help="Minimal output (prints mount path if --open)."
+    )
+
+    # open
+    p_open = sub.add_parser("open", help="Unlock and mount an encrypted vault.")
+    p_open.add_argument(
+        "name",
+        nargs="?",
+        default=DEFAULT_VAULT_NAME,
+        help=f"Vault name (default: {DEFAULT_VAULT_NAME}).",
+    )
+    p_open.add_argument(
+        "--read-only", action="store_true", help="Mount the vault read-only."
+    )
+    p_open.add_argument(
+        "--passphrase-fd",
+        type=int,
+        default=None,
+        help="Read passphrase from an open file descriptor instead of prompting.",
+    )
+    p_open.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Print only the mounted path to stdout (for scripting).",
+    )
+
+    # close
+    p_close = sub.add_parser("close", help="Unmount and lock an open vault.")
+    p_close.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        help=f"Vault name (default: {DEFAULT_VAULT_NAME}).",
+    )
+    p_close.add_argument(
+        "--all",
+        dest="close_all",
+        action="store_true",
+        help="Close all open vaults.",
+    )
+    p_close.add_argument(
+        "--force",
+        action="store_true",
+        help="Force unmount even if files are open (risks data loss).",
+    )
+    p_close.add_argument(
+        "--compact",
+        action="store_true",
+        help="Reclaim unused sparsebundle space after closing (prompts for passphrase).",
+    )
+    p_close.add_argument(
+        "--passphrase-fd",
+        type=int,
+        default=None,
+        help="Read passphrase from an open file descriptor when using --compact.",
+    )
+    p_close.add_argument("-q", "--quiet", action="store_true", help="Suppress output.")
+
+    # status
+    p_status = sub.add_parser("status", help="Show vault open/closed status and paths.")
+    p_status.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        help="Vault name (default: list all vaults).",
+    )
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        _ensure_macos()
+        store = VaultStore(args.home, allow_cloud=args.allow_cloud_path)
+        backend = DiskImageBackend()
+
+        if args.command == "create":
+            return cmd_create(
+                store,
+                backend,
+                name=args.name,
+                size=args.size,
+                leave_open=args.leave_open,
+                allow_timemachine=args.allow_timemachine,
+                passphrase_fd=args.passphrase_fd,
+                quiet=args.quiet,
+            )
+        if args.command == "open":
+            return cmd_open(
+                store,
+                backend,
+                name=args.name,
+                read_only=args.read_only,
+                passphrase_fd=args.passphrase_fd,
+                quiet=args.quiet,
+            )
+        if args.command == "close":
+            if args.close_all and args.name is not None:
+                raise VaultError("Cannot specify both a vault name and --all.")
+            return cmd_close(
+                store,
+                backend,
+                name=args.name,
+                close_all=args.close_all,
+                force=args.force,
+                compact=args.compact,
+                passphrase_fd=args.passphrase_fd,
+                quiet=args.quiet,
+            )
+        if args.command == "status":
+            return cmd_status(store, backend, name=args.name)
+
+        raise VaultError(f"Unknown command: {args.command}")
+    except VaultError as exc:
+        _eprint(f"Error: {exc}")
+        return exc.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
